@@ -120,7 +120,7 @@ Baseado em [`.env.example`](.env.example):
 
 ### Banco de Dados (Docker rápido para desenvolvimento)
 ```bash
-# Subir PostgreSQL local via Compose do backend (ou compose da raiz)
+# Subir PostgreSQL local via Docker Compose do repositório
 cd cattle-vision-backend
 docker compose up -d postgres
 ```
