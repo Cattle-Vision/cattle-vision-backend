@@ -2,147 +2,281 @@
 
 API RESTful, camada de persistência e motor de visão computacional da plataforma **CattleVision**, responsável pela gestão do rebanho, autenticação JWT, armazenamento de mídias, **IA de identificação/enquadramento (`identifier.onnx`)** e **IA de avaliação do Índice de Condição Corporal — ICS (`ics_yolo26m.onnx`)**.
 
-> **Importante — Diferença entre CattleVision e CattleCapture**
+> **Diferença entre CattleVision e CattleCapture**
 >
 > | Aspecto | **CattleVision** (`cattle-vision-backend` + `cattle-vision-frontend`) | **CattleCapture** (`cattle-capture`) |
 > |---|---|---|
 > | **Finalidade principal** | **Avaliação zootécnica completa com escore corporal (ICS)** | **Captura padronizada e curadoria de dataset zootécnico** |
-> | **IA de Identificação / Enquadramento (`identifier.onnx` + guardas)** | **Sim** (servidor ONNX + modelos expostos para Edge AI) | **Sim** (servidor ONNX + modelos expostos para Edge AI) |
+> | **IA de Enquadramento (`identifier.onnx` + guardas)** | **Sim** (servidor ONNX + modelos expostos para Edge AI) | **Sim** (servidor ONNX + modelos expostos para Edge AI) |
 > | **IA de Avaliação de ICS (`YOLO26m` / Escala 1,0–5,0)** | **Sim** (`ics_yolo26m.onnx` via `onnxruntime-node` + fila persistente `IcsJob`) | **Não possui** (intencionalmente ausente) |
 > | **Prontuário, Saúde, GPS, Guarda Compartilhada & Exportação ZIP** | **Sim** | **Sim** |
->
-> Em resumo: o **CattleVision Backend** concentra toda a lógica de avaliação de **ICS (`ics_yolo26m.onnx`)** e fila de processamento corporal consumida pelo `cattle-vision-frontend`. Caso o modelo de ICS não esteja presente nem localmente nem no Vercel Blob, a API sinaliza explicitamente `aiAvailable: false` (`"A IA de avaliação de ICS ainda não está disponível neste servidor."`) sem interromper o restante do sistema.
 
 ---
 
-## Arquitetura e Stack
+## 1. Descrição Geral do Sistema
 
-- **Runtime & HTTP**: Node.js 22 + NestJS 10 + Express 4 + TypeScript 5
-- **Banco de Dados**: PostgreSQL 16 via Prisma ORM 5
-- **Autenticação**: JWT (`jsonwebtoken` + `bcryptjs`)
-- **Armazenamento de Mídia**: Vercel Private Blob (`@vercel/blob`) com fallback automático em Data URI inline no PostgreSQL (`storage.service.ts`) + otimização via `sharp`
-- **Visão Computacional (`onnxruntime-node`)**:
-  - **Enquadramento e Guardas Semânticos** (versionados no Git): `identifier.onnx` (`512×512`), `version-RFB-320.onnx` (`320×240`) e `yolo11n.onnx` (`640×640`).
-  - **Cálculo de ICS** (fora do Git/Vercel bundle): `models/ics_yolo26m.onnx` (`640×640`, ~`77,88 MiB`) processando fila persistente `IcsJob` (`FOR UPDATE SKIP LOCKED`).
+### Objetivo do Software
+Centralizar a regra de negócio, a persistência em banco relacional e a inferência de visão computacional do **CattleVision**, permitindo que operadores em campo registrem bovinos (inclusive via leitor RFID BLE), validem o enquadramento anatômico da garupa e obtenham o **Índice de Condição Corporal (ICS)** e a recomendação de aptidão para abate.
 
----
+### Principais Funcionalidades
+- Autenticação JWT desacoplada e auto-provisionamento de administrador.
+- Gestão completa do rebanho, identificação por brinco/RFID (`POST /api/animals/rfid-scan`), guarda compartilhada entre colaboradores e transferência de posse.
+- Prontuário sanitário e georreferenciado (vacinas, doenças, histórico de piquetes/GPS e observações).
+- Armazenamento híbrido de fotos (Vercel Private Blob ou fallback em Data URI no PostgreSQL) com redimensionamento via `sharp`, entrega WebP e cache `ETag`.
+- **Pipeline de Visão Computacional (4 modelos ONNX — 2 próprios + 2 pré-treinados externos):**
+  - `identifier.onnx` (`9,64 MiB`, entrada `512×512`): **Treinado pela equipe (YOLOv8 customizado)** — detecta a garupa/traseira bovina e gera o score de enquadramento (`0–100%`).
+  - `ics_yolo26m.onnx` (`77,88 MiB`, entrada `640×640`): **Treinado pela equipe (YOLO26m customizado a partir de `YOLO26_VACAS_MEDIO.pt`)** — classifica o ICS em 5 classes (`3.25`, `3.5`, `3.75`, `4.0`, `4.25`) exclusivamente no backend.
+  - `yolo11n.onnx` (`10,22 MiB`, entrada `640×640`): **Pré-treinado oficial Ultralytics YOLO11n (COCO 80 classes)** — guarda semântico que valida presença de bovino (`cow`) e rejeita pessoas/objetos fora do escopo.
+  - `version-RFB-320.onnx` (`1,21 MiB`, entrada `320×240`): **Pré-treinado externo open-source (UltraFace / RFB-320)** — guarda semântico de rostos humanos.
+- Fila persistente `IcsJob` no PostgreSQL com bloqueio atômico (`FOR UPDATE SKIP LOCKED`) e sinalização explícita (`aiAvailable: false`, `"A IA de avaliação de ICS ainda não está disponível neste servidor."`) caso `ics_yolo26m.onnx` não esteja disponível nem localmente nem na nuvem.
+- Painel administrativo com curadoria, regeração em lote de ICS e exportação ZIP do dataset (`metadata.csv`, `manifest.json` e imagens).
 
-## Endpoints Principais (`/api`)
+### Arquitetura Geral
+Arquitetura **modular RESTful desacoplada** (**NestJS + Express + Prisma ORM**), operando tanto em servidor HTTP contínuo (`src/main.ts` — Node/Docker) quanto em função Serverless (`api/index.ts` — Vercel).
 
-- `/api/auth/*`: Registro, login JWT e gestão de perfil (`/api/auth/me`).
-- `/api/animals/*`: CRUD de animais, leitura por tag RFID, guarda compartilhada/colaboradores, histórico de vacinas, doenças, localizações GPS e observações.
-- `/api/photos/*`: Pontuação em tempo real (`/score`), upload (`/upload`), entrega com redimensionamento/WebP/ETag (`/:id`) e recalibração.
-- `/api/ics` e `/api/ics/queue/*`: Status da IA de ICS, enfileiramento por foto/animal e drenagem da fila (`POST /api/ics/queue/process`).
-- `/api/admin/*`: Gestão de usuários, regeração de ICS em lote e exportação ZIP (`metadata.csv` + `manifest.json` + imagens).
-- `/api/health`: Verificação de saúde da API.
+### Diagrama de Arquitetura
 
----
+```mermaid
+flowchart LR
+  FE["CattleVision Frontend / Cliente HTTP<br/>(/api/* + JWT Bearer)"] --> API["NestJS + Express<br/>(src/app.factory.ts)"]
+  API --> MOD_AUTH["AuthModule<br/>(JWT / Bcrypt)"]
+  API --> MOD_ANIMAL["AnimalsModule<br/>(Rebanho, Custódia, Saúde, GPS)"]
+  API --> MOD_PHOTO["PhotosModule<br/>(Upload, Resize Sharp, Score)"]
+  API --> MOD_ICS["VisionModule / IcsQueue<br/>(Fila IcsJob PostgreSQL)"]
+  API --> MOD_ADMIN["AdminModule<br/>(ZIP Export, Usuários, Lote)"]
 
-## Configuração das Variáveis de Ambiente (`.env`)
-
-Baseie-se no arquivo [`.env.example`](.env.example):
-
-| Variável | Obrigatória | Padrão / Exemplo | Descrição |
-|---|---|---|---|
-| `PORT` | Não | `3001` | Porta HTTP do servidor NestJS |
-| `CORS_ORIGIN` | Não | `*` | `*` ou lista separada por vírgula com as origens permitidas (ex.: URL do frontend) |
-| `AUTH_SECRET` | **Sim** | string aleatória >= 32 chars | Chave secreta para assinatura/validação dos tokens JWT |
-| `ADMIN_EMAIL` | **Sim** | `admin@cattlecapture.com` | E-mail do administrador provisionado automaticamente |
-| `ADMIN_PASSWORD` | **Sim** | senha forte em prod | Senha do administrador padrão |
-| `ADMIN_NAME` | Não | `Administrador CattleVision` | Nome exibido para o usuário administrador |
-| `DATA_POSTGRES_PRISMA_URL` | **Sim** | `postgresql://...?schema=public` | String de conexão principal PostgreSQL (com pooler, ex. Neon/Supabase) |
-| `DATA_POSTGRES_URL_NON_POOLING` | **Sim** | `postgresql://...?schema=public` | Conexão direta PostgreSQL sem pooler para `prisma migrate` |
-| `DATABASE_URL` | Opcional | igual à `DATA_POSTGRES_PRISMA_URL` | Aceita como alias pelo `with-env.js` e `env.ts` (útil em Docker) |
-| `BLOB_READ_WRITE_TOKEN` | Recomendada | token Vercel Blob | Habilita storage no Vercel Blob **e** download automático de `ics_yolo26m.onnx` do Private Blob |
-| `BLOB_STORE_ID` | Não | `store_...` | Identificador da Blob Store quando usando OIDC da Vercel |
-| `ICS_MODEL_PATH` | Não | `/app/models/ics_yolo26m.onnx` | Caminho explícito local do ONNX de ICS (opcional; `models/ics_yolo26m.onnx` já é detectado automaticamente) |
-| `ICS_MODEL_URL` | Não | URL HTTPS do `.onnx` | Sobrescreve a URL de download remoto de `ics_yolo26m.onnx` |
-| `ICS_SERVICE_URL` | Não | `http://ics-worker:8000` | URL opcional de microserviço externo dedicado de ICS (`POST /evaluate`) |
-| `ICS_API_TOKEN` | Não | token bearer | Token enviado ao microserviço externo (`ICS_SERVICE_URL`), se configurado |
-| `AI_INFERENCE_MAX_DIM` | Não | `640` | Dimensão máxima de inferência auxiliar |
-
----
-
-## Desenvolvimento Local
-
-```bash
-cd cattle-vision-backend
-cp .env.example .env      # Edite DATABASE/AUTH_SECRET/ADMIN_*
-npm install
-npx prisma generate
-npx prisma migrate deploy
-npm run seed              # Cria admin e calibrações iniciais
-npm run dev               # Inicia em http://localhost:3001
+  MOD_PHOTO --> AI_FRAME["onnxruntime-node<br/>identifier.onnx + yolo11n + RFB-320"]
+  MOD_ICS --> AI_ICS["onnxruntime-node<br/>ics_yolo26m.onnx"]
+  MOD_PHOTO --> BLOB["Vercel Private Blob<br/>(ou Data URI no Banco)"]
+  AI_ICS -. "Download sob demanda<br/>para /tmp (Vercel)" .-> BLOB
+  MOD_AUTH --> DB[("PostgreSQL 16<br/>Prisma ORM")]
+  MOD_ANIMAL --> DB
+  MOD_PHOTO --> DB
+  MOD_ICS --> DB
+  MOD_ADMIN --> DB
 ```
 
 ---
 
-## Colocando em Produção — Docker (Independente)
+## 2. Ambiente de Desenvolvimento
 
-> Ideal para rodar o backend em VM, VPS ou servidor on-premise com o modelo `ics_yolo26m.onnx` embutido localmente.
+- **Sistema Operacional:** Windows (desenvolvimento local) e Linux Debian `node:22-slim` / Vercel Serverless `gru1` (produção).
+- **Compiladores / Runtimes:** Node.js `v22.12.0` (`npm 11.2.0`), TypeScript `^5` (`5.9.3`), Python `3.13` / Google Colab (exportação ONNX).
+- **Ferramentas Adicionais:** Visual Studio Code, Git, Docker / Docker Compose (`postgres:16-alpine`), Vercel CLI (`68.2.0`), Husky.
 
-1. **Garantir o modelo `ics_yolo26m.onnx` na pasta local (fora do Git):**
-   - Coloque o arquivo em `cattle-vision-backend/models/ics_yolo26m.onnx`.
-   - Ele está ignorado no `.gitignore` (não sobe para o repositório), mas **não** está no `.dockerignore`, então será copiado para `/app/models/ics_yolo26m.onnx` dentro da imagem Docker.
-   - *(Se o arquivo não estiver presente e não houver `BLOB_READ_WRITE_TOKEN` configurado, o container sobe normalmente e a API passa a informar que a IA de ICS ainda não está disponível.)*
+---
 
-2. **Configurar variáveis no ambiente do Docker (`docker-compose.yml` ou `.env`):**
-   - Defina obrigatoriamente `AUTH_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` e `CORS_ORIGIN` (ex.: URL do frontend, ou `*` se o frontend acessar via proxy server-side).
-   - Se for usar Vercel Blob remoto em vez de banco inline para fotos, preencha `BLOB_READ_WRITE_TOKEN`.
+## 3. Dependências
 
-3. **Subir Backend + PostgreSQL via Compose do próprio backend:**
+Extraídas de [`package.json`](package.json):
+
+- **Runtime e Frameworks:** `@nestjs/core` `^10.4.22`, `@nestjs/common` `^10.4.22`, `@nestjs/platform-express` `^10.4.22`, `express` `^4.22.3`, `reflect-metadata` `^0.2.2`, `rxjs` `^7.8.2`
+- **ORM e Banco de Dados:** `prisma` `^5.22.0`, `@prisma/client` `^5.22.0`
+- **Visão Computacional e Mídia:** `onnxruntime-node` `^1.30.0`, `sharp` `^0.35.5`, `@vercel/blob` `^2.8.0`, `multer` `^1.4.5-lts.2`, `adm-zip` `^0.6.1`
+- **Autenticação, Validação e Telemetria:** `jsonwebtoken` `^9.0.2`, `bcryptjs` `^3.0.3`, `class-validator` `^0.14.4`, `class-transformer` `^0.5.1`, `@vercel/analytics` `^2.0.1`
+- **Desenvolvimento (`devDependencies`):** `@nestjs/cli` `^10.4.9`, `typescript` `^5`, `husky` `^9.1.7`, `@types/node` `^20`, `@types/express` `^4.17.25`, `@types/jsonwebtoken` `^9.0.7`, `@types/bcryptjs` `^2.4.6`, `@types/multer` `^1.4.13`, `@types/adm-zip` `^0.5.5`
+
+---
+
+## 4. Instalação e Configuração das Variáveis de Ambiente
+
+### Pré-requisitos
+- Node.js `20+` (recomendado `22+`), `npm` e PostgreSQL `16+` (local ou via Docker).
+
+### Passo a Passo de Instalação
+
+```bash
+cd cattle-vision-backend
+npm install
+cp .env.example .env      # No PowerShell: Copy-Item .env.example .env
+```
+
+### Variáveis de Ambiente (`.env`)
+
+Baseado em [`.env.example`](.env.example):
+
+| Variável | Obrigatória | Padrão / Exemplo | Descrição |
+|---|---|---|---|
+| `PORT` | Não | `3001` | Porta HTTP do servidor NestJS |
+| `CORS_ORIGIN` | Não | `*` | `*` ou lista separada por vírgula com origens permitidas |
+| `AUTH_SECRET` | **Sim** | string >= 32 chars | Chave secreta usada na assinatura/validação de tokens JWT |
+| `ADMIN_EMAIL` | **Sim** | `admin@cattlecapture.com` | E-mail do administrador padrão |
+| `ADMIN_PASSWORD` | **Sim** | senha forte em produção | Senha do administrador padrão |
+| `ADMIN_NAME` | Não | `Administrador CattleVision` | Nome exibido do usuário administrador |
+| `DATA_POSTGRES_PRISMA_URL` | **Sim** | `postgresql://...?schema=public` | String de conexão PostgreSQL (com pooler em produção) |
+| `DATA_POSTGRES_URL_NON_POOLING` | **Sim** | `postgresql://...?schema=public` | Conexão PostgreSQL direta para `prisma migrate` |
+| `DATABASE_URL` | Opcional | igual à `DATA_POSTGRES_PRISMA_URL` | Alias aceito por `scripts/with-env.js` e `src/config/env.ts` |
+| `BLOB_READ_WRITE_TOKEN` | Recomendada | token Vercel Blob | Habilita storage de imagens no Vercel Blob e download de `ics_yolo26m.onnx` |
+| `BLOB_STORE_ID` | Não | `store_...` | ID da store quando usando OIDC da Vercel |
+| `ICS_MODEL_PATH` | Não | `/app/models/ics_yolo26m.onnx` | Caminho explícito local do ONNX de ICS (opcional; `./models/ics_yolo26m.onnx` é detectado automaticamente) |
+| `ICS_MODEL_URL` | Não | URL HTTPS do `.onnx` | URL direta opcional para download do modelo ICS |
+| `ICS_SERVICE_URL` | Não | `http://ics-worker:8000` | Microserviço HTTP externo opcional (`POST /evaluate`) |
+| `ICS_API_TOKEN` | Não | token bearer | Token de autorização para `ICS_SERVICE_URL` |
+| `AI_INFERENCE_MAX_DIM` | Não | `640` | Dimensão máxima da inferência auxiliar |
+
+---
+
+## 5. Configuração Local e Banco de Dados
+
+### Banco de Dados (Docker rápido para desenvolvimento)
+```bash
+# Subir PostgreSQL local via Compose do backend (ou compose da raiz)
+cd cattle-vision-backend
+docker compose up -d postgres
+```
+
+### Migrações, Seed e Execução Local
+```bash
+npx prisma generate
+npx prisma migrate deploy     # Aplica migrações versionadas em prisma/migrations/
+npm run seed                  # Provisiona admin do .env e calibrações iniciais
+npm run dev                   # Inicia servidor em http://localhost:3001
+```
+
+---
+
+## 6. Colocando em Produção
+
+### Opção A: Produção via Docker (Independente)
+
+1. **Disponibilizar `ics_yolo26m.onnx` localmente (fora do Git):**
+   - Coloque o arquivo em `cattle-vision-backend/models/ics_yolo26m.onnx` (ignorado no `.gitignore` e `.vercelignore`, mas incluído no Docker por não constar no `.dockerignore`).
+   - *(Se não houver arquivo local nem `BLOB_READ_WRITE_TOKEN`/`ICS_MODEL_URL`, o container inicia normalmente e informa que a IA de ICS ainda não está disponível.)*
+2. **Definir variáveis de ambiente** no ambiente/Compose (`AUTH_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `CORS_ORIGIN`, `BLOB_READ_WRITE_TOKEN` se usar Blob).
+3. **Subir os containers:**
    ```bash
    cd cattle-vision-backend
    docker compose up -d --build
    ```
-   O script de boot (`scripts/safe-start.js`) executa automaticamente backup JSON preventivo em `/app/backups`, aplica `npx prisma migrate deploy` de forma não-destrutiva e sobe o servidor na porta `3001`.
+   O entrypoint (`scripts/safe-start.js`) executa snapshot preventivo em `/app/backups`, aplica `npx prisma migrate deploy` e inicia `node dist/main.js` na porta `3001`.
+4. **Validar:** `curl http://localhost:3001/api/health` e `curl http://localhost:3001/api/ics`.
 
-4. **Popular seed inicial (primeira subida, opcional pois o login admin já faz upsert):**
-   ```bash
-   docker exec -it cattle-vision-backend npm run seed
-   ```
+### Opção B: Produção via Vercel (Serverless)
 
-5. **Verificar funcionamento:**
-   - API Health: `curl http://localhost:3001/api/health`
-   - Status da IA de ICS: `curl http://localhost:3001/api/ics` (deve retornar `"aiAvailable": true` quando `ics_yolo26m.onnx` estiver carregável).
-   - Volumes persistentes criados: `./storage` (`/app/storage`), `./backups` (`/app/backups`) e `postgres_data`.
+> O [`vercel.json`](vercel.json) já está configurado para região `gru1`, entrypoint `api/index.ts` e `maxDuration: 60s`. O arquivo `models/ics_yolo26m.onnx` é excluído pelo [`.vercelignore`](.vercelignore) para manter a função abaixo de `250 MB` e é baixado sob demanda para `/tmp/ics_yolo26m.onnx`.
 
----
-
-## Colocando em Produção — Vercel (Serverless)
-
-> O `vercel.json` já está configurado para região `gru1` (São Paulo), entrada `api/index.ts`, `maxDuration: 60s` e inclusão automática dos modelos leves + binários Linux x64 do `onnxruntime-node`. O modelo pesado `ics_yolo26m.onnx` fica listado no `.vercelignore` para manter o bundle abaixo de `250 MB` e é baixado sob demanda para `/tmp/ics_yolo26m.onnx`.
-
-1. **Criar o Banco PostgreSQL gerenciado** (Neon, Supabase ou Vercel Postgres) e anotar:
-   - Connection string com pooler → `DATA_POSTGRES_PRISMA_URL`
-   - Connection string direta (sem pooler) → `DATA_POSTGRES_URL_NON_POOLING`
-
-2. **Configurar o Vercel Private Blob (para fotos e para o modelo ICS):**
-   - No painel da Vercel (**Storage → Blob**), crie uma store **Private** (ou use a existente).
-   - Copie `BLOB_READ_WRITE_TOKEN` e `BLOB_STORE_ID`.
-   - Faça o upload do arquivo `ics_yolo26m.onnx` para o caminho `models/ics_yolo26m.onnx` nesse Blob (ou defina `ICS_MODEL_URL` apontando para onde o arquivo estiver hospedado).
-   - *(Se não quiser subir a IA de ICS ainda, deixe sem `ICS_MODEL_URL` e sem o arquivo no Blob: o sistema informará que a IA de ICS ainda não está disponível.)*
-
-3. **Aplicar migrações e seed apontando para o banco de produção:**
+1. **Banco PostgreSQL gerenciado:** Crie a instância (Neon / Supabase / Vercel Postgres) e configure `DATA_POSTGRES_PRISMA_URL` e `DATA_POSTGRES_URL_NON_POOLING`.
+2. **Vercel Private Blob:** Crie uma Blob Store **Private**, copie `BLOB_READ_WRITE_TOKEN` e `BLOB_STORE_ID` e envie o arquivo `ics_yolo26m.onnx` para o caminho `models/ics_yolo26m.onnx` na store.
+3. **Aplicar schema e seed no banco de produção:**
    ```bash
    cd cattle-vision-backend
-   # Garanta que DATA_POSTGRES_PRISMA_URL e DATA_POSTGRES_URL_NON_POOLING no .env apontam para a produção
    npx prisma migrate deploy
    npm run seed
    ```
-
-4. **Configurar as Environment Variables no projeto da Vercel (`cattle-vision-backend`):**
-   - `AUTH_SECRET` (chave forte única)
-   - `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME`
-   - `CORS_ORIGIN` (`https://seu-frontend.vercel.app` ou `*`)
-   - `DATA_POSTGRES_PRISMA_URL`
-   - `DATA_POSTGRES_URL_NON_POOLING`
-   - `BLOB_READ_WRITE_TOKEN` e `BLOB_STORE_ID`
-
-5. **Publicar em produção:**
+4. **Configurar as Environment Variables no painel da Vercel** (`AUTH_SECRET`, `ADMIN_*`, `CORS_ORIGIN`, `DATA_POSTGRES_*`, `BLOB_*`).
+5. **Deploy manual:**
    ```bash
-   cd cattle-vision-backend
-   npx vercel link         # apenas na primeira vez
+   npx vercel link         # primeira vez
    npx vercel --prod
    ```
-   Valide acessando `https://sua-api.vercel.app/api/health` e `https://sua-api.vercel.app/api/ics`.
+
+---
+
+## 7. Estrutura do Código
+
+```text
+cattle-vision-backend/
+├── api/index.ts                        # Adaptador Serverless da Vercel
+├── models/                             # Modelos ONNX server-side (yolo11n, version-RFB-320, ics_yolo26m)
+├── identifier.onnx                     # Modelo YOLO de enquadramento anatômico
+├── prisma/
+│   ├── schema.prisma                   # Modelos User, Animal, Photo, IcsJob, Saúde e Custódia
+│   ├── migrations/                     # Migrações SQL versionadas PostgreSQL
+│   └── seed.ts                         # Provisionamento de admin e calibração
+├── scripts/
+│   ├── safe-start.js                   # Boot seguro Docker/local (backup + migrate deploy + start)
+│   ├── db-backup.js                    # Snapshot JSON preventivo em ./backups/
+│   ├── check-migrations.js             # Verificação de integridade de migrações Prisma
+│   └── with-env.js                     # Loader de .env e aliases PostgreSQL
+└── src/
+    ├── main.ts / app.factory.ts        # Bootstrap NestJS/Express, CORS, prefixo /api e ValidationPipe
+    ├── config/env.ts                   # Resolução de variáveis de ambiente e URLs de banco
+    ├── prisma/                         # PrismaModule e PrismaService
+    ├── common/                         # Filtros globais de exceção, analytics e utilitários
+    └── modules/
+        ├── auth/                       # Login, cadastro, perfil JWT e guards (JwtAuthGuard / AdminGuard)
+        ├── animals/                    # CRUD de animais, RFID scan, custódia, vacinas, doenças, GPS e observações
+        ├── photos/                     # Upload, score ao vivo, entrega redimensionada/WebP e recalibração
+        ├── vision/                     # AiVisionService (ONNX), IcsService, IcsQueueService e StorageService
+        ├── admin/                      # Gestão de usuários, regeração em lote de ICS e exportação ZIP
+        └── health/                     # Endpoints GET / e GET /api/health
+```
+
+---
+
+## 8. Interface
+
+Este repositório corresponde exclusivamente à **API RESTful headless**, consumida pelo [`cattle-vision-frontend`](https://github.com/Cattle-Vision/cattle-vision-frontend). Ao acessar `GET /`, é exibida uma página HTML resumida com status do serviço e lista de rotas.
+
+---
+
+## 9. APIs
+
+Todas as rotas da API utilizam prefixo `/api`. Rotas protegidas exigem cabeçalho `Authorization: Bearer <token>`.
+
+| Método | URL | Descrição |
+|---|---|---|
+| `GET` | `/api/health` | Status e ambiente do servidor |
+| `POST` | `/api/auth/login` · `/api/auth/register` | Autenticação e cadastro JWT |
+| `GET` / `PATCH` | `/api/auth/me` | Consulta e edição do perfil |
+| `GET` / `POST` | `/api/animals` | Lista rebanho (`?summary=1`, `?tag=`) ou cadastra animal |
+| `POST` | `/api/animals/rfid-scan` | Busca por tag RFID e ingresso automático na guarda compartilhada |
+| `GET` / `PATCH` / `DELETE` | `/api/animals/:id` | Detalha, atualiza ou exclui um animal |
+| `POST` / `DELETE` | `/api/animals/:id/collaborators` (`/:userId`) · `transfer-ownership` | Guarda compartilhada e transferência de posse |
+| `GET` / `POST` / `PATCH` / `DELETE` | `/api/animals/:id/vaccines` · `diseases` · `locations` · `observations` | Registros sanitários, histórico de movimentação GPS e observações |
+| `GET` | `/api/photos/:id` | Entrega da imagem com redimensionamento (`?w=`) e negociação WebP/ETag |
+| `POST` | `/api/photos/score` | Avaliação instantânea de enquadramento (`?mode=live`) |
+| `POST` / `DELETE` | `/api/photos/upload` · `/api/photos/:id` | Upload multipart (cria job na fila `IcsJob` quando IA ICS ativa) e remoção |
+| `GET` / `POST` | `/api/ics` · `/api/ics/queue/photo/:photoId` · `animal/:animalId` · `status` · `process` | Status da IA de ICS, enfileiramento e processamento da fila |
+| `GET` / `POST` / `PATCH` / `DELETE` | `/api/admin/stats` · `animals` · `users` · `recalibrate` · `ics/regenerate` · `export` | Curadoria administrativa e exportação ZIP/CSV |
+
+**Exemplo de Requisição e Resposta (`POST /api/ics/queue/process`):**
+
+Requisição:
+```http
+POST /api/ics/queue/process
+Authorization: Bearer <JWT>
+Content-Type: application/json
+
+{
+  "animalId": "cmur9pcz80001tpk0rtwp61v1"
+}
+```
+
+Resposta (`200 OK`):
+```json
+{
+  "processed": true,
+  "remainingQueued": 0,
+  "ics": {
+    "aiAvailable": true,
+    "status": "CALCULATED",
+    "score": 4.25,
+    "classification": "Sobrepeso",
+    "slaughterReady": true,
+    "slaughterStatus": "READY",
+    "aiModelVersion": "yolo26m-ics-v1"
+  }
+}
+```
+
+---
+
+## 10. Testes e Verificação
+
+Não há suíte de testes unitários automatizados (`npm test` / Jest) configurada em `src/`. A validação do projeto é realizada via checagem estática, build de produção, validação de migrações e hooks Git (`husky`):
+
+```bash
+npm run typecheck    # npx tsc --noEmit
+npm run build        # prisma generate && nest build
+npm run db:check     # node scripts/check-migrations.js --with-db
+```
+
+---
+
+## Melhorias para a Próxima Equipe (Roadmap / Handoff)
+
+1. **Utilizar o sistema de coleta desenvolvido (`CattleCapture`) para gerar um dataset próprio:** Reunir capturas padronizadas com validação anatômica e exportação estruturada (`ZIP` + `metadata.csv` + `manifest.json`).
+2. **Consultar especialista para realizar anotações do dataset:** Envolver um médico-veterinário ou zootecnista na rotulagem padronizada das imagens (escala ICS 1,0–5,0 e aptidão).
+3. **Separar a IA de ICS do backend principal (se necessário):** Extrair o motor `ics_yolo26m.onnx` para um worker/microserviço dedicado (`ICS_SERVICE_URL`), mantendo a fila persistente `IcsJob` na API REST NestJS.
+4. **Adicionar a nova IA de ICS gerada com o dataset próprio no sistema:** Treinar o novo modelo sobre o dataset anotado e plugar os pesos atualizados no `AiVisionService` / `IcsService`.
