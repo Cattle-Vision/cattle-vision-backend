@@ -120,7 +120,9 @@ export class PhotosService {
     try {
       const result = await this.aiVision.analyzeRearImage(buffer, { fastLive });
       const ics = fastLive
-        ? this.icsService.buildDevelopmentPlaceholder()
+        ? this.icsService.isIcsAvailable()
+          ? this.icsService.buildPendingPlaceholder("NOT_REQUESTED")
+          : this.icsService.buildUnavailablePlaceholder()
         : await this.icsService.evaluateIcsFromBuffer(buffer);
       return { ...result, ics };
     } catch (err) {
@@ -132,7 +134,9 @@ export class PhotosService {
         error: true,
         source: "vision-analysis",
         feedback: "Falha ao processar frame na IA — tente novamente.",
-        ics: this.icsService.buildDevelopmentPlaceholder(),
+        ics: this.icsService.isIcsAvailable()
+          ? this.icsService.buildPendingPlaceholder("NOT_REQUESTED")
+          : this.icsService.buildUnavailablePlaceholder(),
       };
     }
   }
@@ -195,9 +199,14 @@ export class PhotosService {
       : (await this.aiVision.analyzeRearImage(optimizedBuffer)).score;
 
     // Garante existência da tabela de fila ICS (idempotente e cacheada por instância) e cria
-    // foto + job de avaliação automática na mesma transação para reduzir round-trips ao banco.
-    await this.icsQueue.ensureQueueTable();
-    const ics = this.icsService.buildPendingPlaceholder("QUEUED");
+    // foto + job de avaliação automática na mesma transação quando a IA de ICS está disponível.
+    const icsAvailable = this.icsService.isIcsAvailable();
+    if (icsAvailable) {
+      await this.icsQueue.ensureQueueTable();
+    }
+    const ics = icsAvailable
+      ? this.icsService.buildPendingPlaceholder("QUEUED")
+      : this.icsService.buildUnavailablePlaceholder();
     const priority = user.role === "ADMIN" ? 5 : 0;
     const requestedById = Number(user.id) || null;
 
@@ -244,15 +253,17 @@ export class PhotosService {
         },
       });
 
-      const createdJob = await tx.icsJob.create({
-        data: {
-          photoId: createdPhoto.id,
-          animalId,
-          requestedById,
-          status: "QUEUED",
-          priority,
-        },
-      });
+      const createdJob = icsAvailable
+        ? await tx.icsJob.create({
+            data: {
+              photoId: createdPhoto.id,
+              animalId,
+              requestedById,
+              status: "QUEUED",
+              priority,
+            },
+          })
+        : null;
 
       await tx.animal
         .update({
@@ -272,8 +283,8 @@ export class PhotosService {
       score: aiScore,
       confidence: aiScore,
       ics,
-      icsQueued: true,
-      icsJobId: icsJob.id,
+      icsQueued: icsAvailable,
+      icsJobId: icsJob?.id ?? null,
       lowQuality,
       storageType,
     };

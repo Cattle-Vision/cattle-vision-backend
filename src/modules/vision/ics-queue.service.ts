@@ -156,6 +156,16 @@ export class IcsQueueService {
 
     await this.assertAnimalAccess(photo.animalId, user);
 
+    if (!this.icsService.isIcsAvailable()) {
+      return {
+        queued: false,
+        aiAvailable: false,
+        position: 0,
+        totalQueued: 0,
+        message: "A IA de avaliação de ICS ainda não está disponível neste servidor.",
+      };
+    }
+
     if (!options?.force && photo.icsStatus === "CALCULATED") {
       return {
         queued: false,
@@ -222,6 +232,17 @@ export class IcsQueueService {
   ) {
     await this.ensureQueueTable();
     await this.assertAnimalAccess(animalId, user);
+
+    if (!this.icsService.isIcsAvailable()) {
+      return {
+        queued: false,
+        aiAvailable: false,
+        queuedCount: 0,
+        totalPhotos: 0,
+        queuedTotal: 0,
+        message: "A IA de avaliação de ICS ainda não está disponível neste servidor.",
+      };
+    }
 
     const photos = await this.prisma.photo.findMany({
       where: { animalId },
@@ -300,6 +321,17 @@ export class IcsQueueService {
     caller: TokenPayload,
     options?: { animalId?: string; onlyMissing?: boolean }
   ) {
+    if (!this.icsService.isIcsAvailable()) {
+      return {
+        queued: false,
+        aiAvailable: false,
+        queuedCount: 0,
+        totalCount: 0,
+        queuedTotal: 0,
+        message: "A IA de avaliação de ICS ainda não está disponível neste servidor.",
+      };
+    }
+
     await this.ensureQueueTable();
     const animalId = options?.animalId?.trim();
     const onlyMissing = Boolean(options?.onlyMissing);
@@ -520,7 +552,12 @@ export class IcsQueueService {
       }
 
       const ics = await this.icsService.evaluateIcsFromBuffer(photoData.buffer);
-      const nextPhotoStatus = ics.status === "CALCULATED" ? "CALCULATED" : "FAILED";
+      const nextPhotoStatus =
+        ics.status === "CALCULATED"
+          ? "CALCULATED"
+          : ics.status === "IN_DEVELOPMENT" || ics.aiAvailable === false
+            ? "IN_DEVELOPMENT"
+            : "FAILED";
 
       const [updatedPhoto, completedJob] = await this.prisma.$transaction([
         this.prisma.photo.update({

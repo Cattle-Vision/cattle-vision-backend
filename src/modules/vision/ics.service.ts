@@ -1,5 +1,5 @@
 import { Injectable } from "@nestjs/common";
-import { AiVisionService } from "./ai-vision.service";
+import { AiVisionService, IcsModelUnavailableError } from "./ai-vision.service";
 
 export type IcsStatus =
   | "IN_DEVELOPMENT"
@@ -54,7 +54,37 @@ export function getIcsClassification(score: number | null | undefined): string {
 export class IcsService {
   constructor(private readonly aiVision: AiVisionService) {}
 
+  isIcsAvailable(): boolean {
+    return this.aiVision.isIcsConfiguredOrLoaded();
+  }
+
+  buildUnavailablePlaceholder(customMessage?: string): IcsEvaluationResult {
+    const reason =
+      customMessage ||
+      "A IA de avaliação de ICS ainda não está disponível neste servidor.";
+    return {
+      aiAvailable: false,
+      status: "IN_DEVELOPMENT",
+      score: null,
+      scale: "1.0 - 5.0 (Padrão Zootécnico Bovino)",
+      classification: "IA de ICS ainda não disponível",
+      slaughterReady: null,
+      slaughterStatus: "IN_DEVELOPMENT",
+      slaughterLabel: "IA ainda não disponível",
+      slaughterReason: reason,
+      morphologicalFeatures: null,
+      contourPoints: null,
+      aiModelVersion: null,
+      message: reason,
+      source: "development-placeholder",
+      estimatedAt: new Date().toISOString(),
+    };
+  }
+
   buildPendingPlaceholder(status: IcsStatus = "NOT_REQUESTED", customMessage?: string): IcsEvaluationResult {
+    if (status === "IN_DEVELOPMENT") {
+      return this.buildUnavailablePlaceholder(customMessage);
+    }
     const labelByStatus: Record<string, string> = {
       QUEUED: "Na fila de processamento",
       PROCESSING: "Processando IA de ICS...",
@@ -129,13 +159,29 @@ export class IcsService {
     }
 
     if (p?.icsStatus === "QUEUED") {
+      if (!this.isIcsAvailable()) {
+        return this.buildUnavailablePlaceholder();
+      }
       return this.buildPendingPlaceholder("QUEUED");
     }
     if (p?.icsStatus === "PROCESSING") {
       return this.buildPendingPlaceholder("PROCESSING");
     }
+    if (p?.icsStatus === "IN_DEVELOPMENT") {
+      return this.buildUnavailablePlaceholder(p?.slaughterReason || undefined);
+    }
     if (p?.icsStatus === "FAILED" || p?.icsStatus === "ERROR") {
+      if (
+        typeof p?.slaughterReason === "string" &&
+        p.slaughterReason.toLowerCase().includes("ainda não está disponível")
+      ) {
+        return this.buildUnavailablePlaceholder(p.slaughterReason);
+      }
       return this.buildPendingPlaceholder(p.icsStatus, p?.slaughterReason || undefined);
+    }
+
+    if (!this.isIcsAvailable()) {
+      return this.buildUnavailablePlaceholder();
     }
 
     return this.buildPendingPlaceholder("NOT_REQUESTED");
@@ -152,16 +198,45 @@ export class IcsService {
     const queued = formattedPhotos.find((p) => p.ics?.status === "QUEUED")?.ics;
     if (queued) return queued;
 
+    const unavailable = formattedPhotos.find(
+      (p) => p.ics?.status === "IN_DEVELOPMENT" || p.ics?.aiAvailable === false
+    )?.ics;
+    if (unavailable) return unavailable;
+
     const failed = formattedPhotos.find(
       (p) => p.ics?.status === "FAILED" || p.ics?.status === "ERROR"
     )?.ics;
     if (failed) return failed;
 
-    return this.buildPendingPlaceholder("NOT_REQUESTED");
+    return this.isIcsAvailable()
+      ? this.buildPendingPlaceholder("NOT_REQUESTED")
+      : this.buildUnavailablePlaceholder();
   }
 
   getServiceInfo() {
     const externalUrl = process.env.ICS_SERVICE_URL?.trim();
+    const available = this.isIcsAvailable();
+    if (!available) {
+      return {
+        status: "unavailable",
+        aiAvailable: false,
+        modelStatus: "UNAVAILABLE",
+        queueEnabled: false,
+        modelVersion: null,
+        classes: ["3.25", "3.5", "3.75", "4.0", "4.25"],
+        scale: "1.0 - 5.0",
+        notice:
+          "A IA de avaliação de ICS ainda não está disponível neste ambiente (modelo ics_yolo26m.onnx ausente).",
+        architecture: {
+          mode: "unavailable",
+          externalConfigured: false,
+          modelStatus: "UNAVAILABLE",
+        },
+        description: "Serviço de Diagnóstico de Índice de Condição Corporal (ICS) Bovino (YOLO26m)",
+        version: "2.0.0",
+      };
+    }
+
     return {
       status: "active",
       aiAvailable: true,
@@ -253,6 +328,10 @@ export class IcsService {
       }
     }
 
+    if (!this.isIcsAvailable()) {
+      return this.buildUnavailablePlaceholder();
+    }
+
     try {
       const det = await this.aiVision.analyzeIcsImage(imageBuffer);
       if (!det.detected || det.score === null) {
@@ -316,6 +395,9 @@ export class IcsService {
         estimatedAt: new Date().toISOString(),
       };
     } catch (err) {
+      if (err instanceof IcsModelUnavailableError) {
+        return this.buildUnavailablePlaceholder(err.message);
+      }
       return this.buildPendingPlaceholder(
         "FAILED",
         `Erro ao executar modelo ICS no servidor: ${(err as Error).message}`

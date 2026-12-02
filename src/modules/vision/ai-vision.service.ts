@@ -106,6 +106,15 @@ const COCO_NON_BOVINE_LABELS: Record<number, string> = {
   73: "livro",
 };
 
+export class IcsModelUnavailableError extends Error {
+  constructor(
+    message = "A IA de avaliação de ICS ainda não está disponível neste ambiente (modelo ics_yolo26m.onnx ausente)."
+  ) {
+    super(message);
+    this.name = "IcsModelUnavailableError";
+  }
+}
+
 /**
  * Motor de Inferência IA ONNX para Enquadramento Anatômico da Garupa (`src/modules/vision/ai-vision.service.ts`).
  *
@@ -135,6 +144,7 @@ export class AiVisionService {
   private modelInitPromise: Promise<{ session: any; ort: any } | null> | null = null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private icsInitPromise: Promise<{ session: any; ort: any } | null> | null = null;
+  private icsUnavailableUntil = 0;
   private sharpLoader: typeof sharp | null = null;
   /** Fila mutex para garantir inferência ONNX estritamente sequencial (1 imagem por vez). */
   private inferenceQueue: Promise<void> = Promise.resolve();
@@ -880,6 +890,38 @@ export class AiVisionService {
     });
   }
 
+  hasLocalIcsModel(): boolean {
+    if (this.icsSession) return true;
+    const envPath = process.env.ICS_MODEL_PATH?.trim();
+    const tmpPath = path.join(os.tmpdir(), "ics_yolo26m.onnx");
+    const localCandidates = [
+      ...(envPath ? [envPath] : []),
+      this.resolveModelFile("ics_yolo26m.onnx"),
+      tmpPath,
+    ].filter((p): p is string => Boolean(p));
+
+    for (const candidate of localCandidates) {
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).size > 1_000_000) {
+          return true;
+        }
+      } catch {
+        // segue para o próximo caminho
+      }
+    }
+    return false;
+  }
+
+  isIcsConfiguredOrLoaded(): boolean {
+    if (this.icsSession || this.hasLocalIcsModel()) return true;
+    if (Date.now() < this.icsUnavailableUntil) return false;
+    if (process.env.ICS_SERVICE_URL?.trim()) return true;
+    if (process.env.ICS_MODEL_URL?.trim()) return true;
+    if (process.env.BLOB_READ_WRITE_TOKEN?.trim()) return true;
+    if (process.env.VERCEL_OIDC_TOKEN?.trim() && process.env.BLOB_STORE_ID?.trim()) return true;
+    return false;
+  }
+
   /**
    * Resolve ou baixa (para `/tmp/ics_yolo26m.onnx`) o modelo `YOLO26m` FP32 de ICS
    * armazenado no Vercel Private Blob, mantendo a função serverless enxuta (<250MB).
@@ -896,6 +938,7 @@ export class AiVisionService {
     for (const candidate of localCandidates) {
       try {
         if (fs.existsSync(candidate) && fs.statSync(candidate).size > 1_000_000) {
+          this.icsUnavailableUntil = 0;
           return candidate;
         }
       } catch {
@@ -903,17 +946,27 @@ export class AiVisionService {
       }
     }
 
-    const blobUrl = process.env.ICS_MODEL_URL?.trim() || DEFAULT_ICS_BLOB_URL;
+    const customModelUrl = process.env.ICS_MODEL_URL?.trim();
     const blobToken = process.env.BLOB_READ_WRITE_TOKEN?.trim();
+    const hasOidcBlob =
+      Boolean(process.env.VERCEL_OIDC_TOKEN?.trim()) &&
+      Boolean(process.env.BLOB_STORE_ID?.trim());
+
+    if (!customModelUrl && !blobToken && !hasOidcBlob) {
+      this.icsUnavailableUntil = Date.now() + 60_000;
+      return null;
+    }
+
+    const blobUrl = customModelUrl || DEFAULT_ICS_BLOB_URL;
 
     try {
       let modelBuffer: Buffer | null = null;
 
-      if (blobToken) {
+      if (blobToken || hasOidcBlob) {
         try {
           const blobRes = await get(blobUrl, {
             access: "private",
-            token: blobToken,
+            ...(blobToken ? { token: blobToken } : {}),
           });
           if (blobRes && blobRes.statusCode === 200 && blobRes.stream) {
             const arr = await new Response(
@@ -926,7 +979,7 @@ export class AiVisionService {
         }
       }
 
-      if (!modelBuffer) {
+      if (!modelBuffer && (customModelUrl || blobToken)) {
         const headers: Record<string, string> = {};
         if (blobToken) {
           headers.Authorization = `Bearer ${blobToken}`;
@@ -941,6 +994,7 @@ export class AiVisionService {
         const tempWritePath = `${tmpPath}.${Date.now()}.tmp`;
         fs.writeFileSync(tempWritePath, modelBuffer);
         fs.renameSync(tempWritePath, tmpPath);
+        this.icsUnavailableUntil = 0;
         console.log(
           `[ICS-AI] Modelo ics_yolo26m.onnx baixado e cacheado em ${tmpPath} (${Math.round(
             modelBuffer.byteLength / (1024 * 1024)
@@ -952,6 +1006,7 @@ export class AiVisionService {
       console.error("[ICS-AI] Erro ao obter modelo ICS do Blob:", (err as Error).message);
     }
 
+    this.icsUnavailableUntil = Date.now() + 60_000;
     return null;
   }
 
@@ -1014,7 +1069,7 @@ export class AiVisionService {
     return this.enqueueInference(async () => {
       const loaded = await this.initIcsModel();
       if (!loaded) {
-        throw new Error("Modelo ONNX de ICS (ics_yolo26m.onnx) indisponível no servidor.");
+        throw new IcsModelUnavailableError();
       }
 
       const { session: sess, ort } = loaded;

@@ -17,6 +17,9 @@
 !/storage/uploads/.gitkeep
 /backups/
 
+# Large model weights (downloaded from Vercel Blob on serverless, kept local for Docker)
+/models/ics_yolo26m.onnx
+
 # TypeScript
 *.tsbuildinfo
 next-env.d.ts

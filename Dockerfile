@@ -10,6 +10,9 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --ignore-scripts --network-timeout=1000000 || npm install --ignore-scripts --network-timeout=1000000
 
+ENV DATA_POSTGRES_PRISMA_URL="postgresql://postgres:postgres@localhost:5432/cattle_vision?schema=public"
+ENV DATA_POSTGRES_URL_NON_POOLING="postgresql://postgres:postgres@localhost:5432/cattle_vision?schema=public"
+
 COPY prisma ./prisma/
 RUN npx prisma generate
 
