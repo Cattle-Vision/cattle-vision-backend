@@ -103,10 +103,12 @@ Baseado em [`.env.example`](.env.example):
 | `ADMIN_EMAIL` | **Sim** | `admin@cattlecapture.com` | E-mail do administrador padrão |
 | `ADMIN_PASSWORD` | **Sim** | senha forte em produção | Senha do administrador padrão |
 | `ADMIN_NAME` | Não | `Administrador CattleVision` | Nome exibido do usuário administrador |
-| `DATA_POSTGRES_PRISMA_URL` | **Sim** | `postgresql://...?schema=public` | String de conexão PostgreSQL (com pooler em produção) |
-| `DATA_POSTGRES_URL_NON_POOLING` | **Sim** | `postgresql://...?schema=public` | Conexão PostgreSQL direta para `prisma migrate` |
+| `DATA_POSTGRES_PRISMA_URL` | **Sim (Local/Vercel)** | `postgresql://...?schema=public` | String de conexão PostgreSQL (com pooler em produção Vercel; no Docker é resolvida para `@postgres:5432`) |
+| `DATA_POSTGRES_URL_NON_POOLING` | **Sim (Local/Vercel)** | `postgresql://...?schema=public` | Conexão PostgreSQL direta para `prisma migrate` |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Não | `postgres` / `postgres` / `cattle_vision` | Credenciais do banco PostgreSQL dentro do Docker Compose (`postgres:5432`, volume `postgres_data`) |
 | `DATABASE_URL` | Opcional | igual à `DATA_POSTGRES_PRISMA_URL` | Alias aceito por `scripts/with-env.js` e `src/config/env.ts` |
-| `BLOB_READ_WRITE_TOKEN` | Recomendada | token Vercel Blob | Habilita storage de imagens no Vercel Blob e download de `ics_yolo26m.onnx` |
+| `STORAGE_MODE` | Não | `local` (Docker) | Com `local`, salva fotos em `/app/storage/uploads` (volume Docker `backend_storage`), ignorando Vercel Blob |
+| `BLOB_READ_WRITE_TOKEN` | Recomendada (Vercel) | token Vercel Blob | Na Vercel, habilita storage no Private Blob e download de `ics_yolo26m.onnx` |
 | `BLOB_STORE_ID` | Não | `store_...` | ID da store quando usando OIDC da Vercel |
 | `ICS_MODEL_PATH` | Não | `/app/models/ics_yolo26m.onnx` | Caminho explícito local do ONNX de ICS (opcional; `./models/ics_yolo26m.onnx` é detectado automaticamente) |
 | `ICS_MODEL_URL` | Não | URL HTTPS do `.onnx` | URL direta opcional para download do modelo ICS |
@@ -139,16 +141,18 @@ npm run dev                   # Inicia servidor em http://localhost:3001
 
 ### Opção A: Produção via Docker (Independente)
 
+> No [`docker-compose.yml`](docker-compose.yml), tanto o **PostgreSQL** (`postgres:16-alpine` no host interno `postgres:5432`) quanto os arquivos de **fotos e backups** rodam em **volumes gerenciados pelo Docker** (`postgres_data`, `backend_storage:/app/storage` e `backend_backups:/app/backups`). Mesmo que o `.env` local contenha `localhost:5432` para desenvolvimento fora do container, o Compose aponta automaticamente para `@postgres:5432` (a menos que você defina `DOCKER_DATABASE_URL`).
+
 1. **Disponibilizar `ics_yolo26m.onnx` localmente (fora do Git):**
    - Coloque o arquivo em `cattle-vision-backend/models/ics_yolo26m.onnx` (ignorado no `.gitignore` e `.vercelignore`, mas incluído no Docker por não constar no `.dockerignore`).
    - *(Se não houver arquivo local nem `BLOB_READ_WRITE_TOKEN`/`ICS_MODEL_URL`, o container inicia normalmente e informa que a IA de ICS ainda não está disponível.)*
-2. **Definir variáveis de ambiente** no ambiente/Compose (`AUTH_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `CORS_ORIGIN`, `BLOB_READ_WRITE_TOKEN` se usar Blob).
+2. **Definir variáveis de ambiente** no `.env` ou Compose (`AUTH_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `CORS_ORIGIN`, mantendo `STORAGE_MODE=local` para gravar imagens no volume Docker `backend_storage`).
 3. **Subir os containers:**
    ```bash
    cd cattle-vision-backend
    docker compose up -d --build
    ```
-   O entrypoint (`scripts/safe-start.js`) executa snapshot preventivo em `/app/backups`, aplica `npx prisma migrate deploy` e inicia `node dist/main.js` na porta `3001`.
+   O entrypoint (`scripts/safe-start.js`) aguarda o `postgres` saudável, executa snapshot preventivo no volume `backend_backups` (`/app/backups`), aplica `npx prisma migrate deploy` e inicia `node dist/main.js` na porta `3001`.
 4. **Validar:** `curl http://localhost:3001/api/health` e `curl http://localhost:3001/api/ics`.
 
 ### Opção B: Produção via Vercel (Serverless)

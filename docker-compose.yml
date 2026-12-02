@@ -1,4 +1,23 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cattle-vision-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-cattle_vision}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-cattle_vision}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    stop_grace_period: 30s
+    restart: unless-stopped
+
   backend:
     build: .
     container_name: cattle-vision-backend
@@ -7,41 +26,26 @@ services:
     environment:
       PORT: "3001"
       NODE_ENV: production
+      STORAGE_MODE: ${STORAGE_MODE:-local}
       CORS_ORIGIN: ${CORS_ORIGIN:-*}
       AUTH_SECRET: ${AUTH_SECRET:-cattle-vision-jwt-secret-key-production-2026}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@cattlecapture.com}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
       ADMIN_NAME: ${ADMIN_NAME:-Administrador CattleVision}
-      DATA_POSTGRES_PRISMA_URL: ${DATA_POSTGRES_PRISMA_URL:-postgresql://postgres:postgres@postgres:5432/cattle_capture?schema=public}
-      DATA_POSTGRES_URL_NON_POOLING: ${DATA_POSTGRES_URL_NON_POOLING:-postgresql://postgres:postgres@postgres:5432/cattle_capture?schema=public}
+      # Usa o serviço `postgres` do Docker automaticamente (mesmo que .env local use localhost)
+      DATA_POSTGRES_PRISMA_URL: ${DOCKER_DATABASE_URL:-postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-cattle_vision}?schema=public}
+      DATA_POSTGRES_URL_NON_POOLING: ${DOCKER_DATABASE_URL:-postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-cattle_vision}?schema=public}
       BLOB_READ_WRITE_TOKEN: ${BLOB_READ_WRITE_TOKEN:-}
       BLOB_STORE_ID: ${BLOB_STORE_ID:-}
     volumes:
-      - ./storage:/app/storage
-      - ./backups:/app/backups
+      - backend_storage:/app/storage
+      - backend_backups:/app/backups
     depends_on:
       postgres:
         condition: service_healthy
     restart: unless-stopped
 
-  postgres:
-    image: postgres:16-alpine
-    container_name: cattle-vision-postgres
-    ports:
-      - "5432:5432"
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: cattle_capture
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d cattle_capture"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    stop_grace_period: 30s
-    restart: unless-stopped
-
 volumes:
   postgres_data:
+  backend_storage:
+  backend_backups:

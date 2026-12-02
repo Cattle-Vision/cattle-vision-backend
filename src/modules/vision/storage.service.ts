@@ -73,12 +73,15 @@ export class StorageService {
   ): Promise<{
     filePath: string;
     optimizedBuffer: Buffer;
-    storageType: "vercel-blob" | "database-inline";
+    storageType: "vercel-blob" | "local-volume" | "database-inline";
   }> {
     const optimizedBuffer = await this.optimizeImageBuffer(rawBuffer);
     const pathname = this.safeJpegName(tag);
+    const forceLocalStorage =
+      process.env.VERCEL !== "1" &&
+      process.env.STORAGE_MODE?.trim().toLowerCase() === "local";
 
-    if (this.hasVercelBlobCredentials()) {
+    if (!forceLocalStorage && this.hasVercelBlobCredentials()) {
       try {
         const blob = await put(pathname, optimizedBuffer, {
           access: "private",
@@ -105,9 +108,29 @@ export class StorageService {
               storageType: "vercel-blob",
             };
           } catch {
-            // segue para fallback inline
+            // segue para fallback local/inline
           }
         }
+      }
+    }
+
+    // Em Docker ou servidor local (fora da Vercel Serverless), persiste no volume `/app/storage/uploads`
+    if (process.env.VERCEL !== "1") {
+      try {
+        await fs.mkdir(UPLOADS_DIR, { recursive: true });
+        const uniqueSuffix = Math.random().toString(36).slice(2, 8);
+        const fileName = `${path.basename(pathname, ".jpg")}_${uniqueSuffix}.jpg`;
+        await fs.writeFile(path.join(UPLOADS_DIR, fileName), optimizedBuffer);
+        return {
+          filePath: `storage/uploads/${fileName}`,
+          optimizedBuffer,
+          storageType: "local-volume",
+        };
+      } catch (diskErr) {
+        console.warn(
+          "[storage] Falha ao gravar no volume local, usando fallback inline no banco:",
+          (diskErr as Error).message
+        );
       }
     }
 
