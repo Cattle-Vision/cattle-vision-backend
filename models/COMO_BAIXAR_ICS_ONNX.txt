@@ -1,0 +1,50 @@
+================================================================================
+MODELO DE IA DE ICS (ics_yolo26m.onnx) — ONDE ESTÁ E COMO BAIXAR
+================================================================================
+
+O arquivo de pesos ONNX da IA de avaliação do Índice de Condição Corporal (ICS):
+
+  models/ics_yolo26m.onnx  (77,88 MiB / 81.667.986 bytes)
+  SHA-256: ef5282ef17c4f3be6a8b5090d571b1206601645eec65f84db2f672889962b374
+
+NÃO é versionado diretamente no histórico do Git (.gitignore) nem enviado no
+bundle serverless da Vercel (.vercelignore) por causa do seu tamanho (~78 MiB).
+
+--------------------------------------------------------------------------------
+ONDE ESTÁ HOSPEDADO (GITHUB RELEASE)
+--------------------------------------------------------------------------------
+Página da Release:
+https://github.com/Cattle-Vision/cattle-vision-backend/releases/tag/ics-yolo26m-v1
+
+Link direto para download do arquivo:
+https://github.com/Cattle-Vision/cattle-vision-backend/releases/download/ics-yolo26m-v1/ics_yolo26m.onnx
+
+--------------------------------------------------------------------------------
+COMO BAIXAR E COLOCAR NO LUGAR CERTO (DOCKER / LOCAL)
+--------------------------------------------------------------------------------
+Salve o arquivo exatamente nesta pasta, com o nome:
+
+  cattle-vision-backend/models/ics_yolo26m.onnx
+
+Comandos prontos (a partir da raiz de `cattle-vision-backend`):
+
+- Windows (PowerShell):
+  Invoke-WebRequest -Uri "https://github.com/Cattle-Vision/cattle-vision-backend/releases/download/ics-yolo26m-v1/ics_yolo26m.onnx" -OutFile "models/ics_yolo26m.onnx"
+
+- Linux / macOS / Git Bash:
+  curl -L -o models/ics_yolo26m.onnx "https://github.com/Cattle-Vision/cattle-vision-backend/releases/download/ics-yolo26m-v1/ics_yolo26m.onnx"
+
+Após salvar em `models/ics_yolo26m.onnx`, basta rodar `docker compose up -d --build`
+que o Dockerfile copia o modelo automaticamente para `/app/models/ics_yolo26m.onnx`.
+
+--------------------------------------------------------------------------------
+PRODUÇÃO NA VERCEL (SERVERLESS)
+--------------------------------------------------------------------------------
+Na Vercel, o arquivo não vai no deploy (`.vercelignore`), sendo baixado em
+tempo de execução para `/tmp/ics_yolo26m.onnx` a partir do Vercel Private Blob
+(`BLOB_READ_WRITE_TOKEN`) ou de `ICS_MODEL_URL` (que também pode apontar para o
+link direto da Release acima).
+
+Caso o arquivo não esteja nesta pasta nem acessível por `BLOB_READ_WRITE_TOKEN`
+ou `ICS_MODEL_URL`, o sistema continua funcionando e informa na API/interface que
+a IA de ICS ainda não está disponível.

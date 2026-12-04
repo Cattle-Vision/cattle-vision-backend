@@ -144,7 +144,11 @@ npm run dev                   # Inicia servidor em http://localhost:3001
 > No [`docker-compose.yml`](docker-compose.yml), tanto o **PostgreSQL** (`postgres:16-alpine` no host interno `postgres:5432`) quanto os arquivos de **fotos e backups** rodam em **volumes gerenciados pelo Docker** (`postgres_data`, `backend_storage:/app/storage` e `backend_backups:/app/backups`). Mesmo que o `.env` local contenha `localhost:5432` para desenvolvimento fora do container, o Compose aponta automaticamente para `@postgres:5432` (a menos que você defina `DOCKER_DATABASE_URL`).
 
 1. **Disponibilizar `ics_yolo26m.onnx` localmente (fora do Git):**
-   - Coloque o arquivo em `cattle-vision-backend/models/ics_yolo26m.onnx` (ignorado no `.gitignore` e `.vercelignore`, mas incluído no Docker por não constar no `.dockerignore`).
+   - O arquivo (`77,88 MiB`) fica hospedado na [Release `ics-yolo26m-v1`](https://github.com/Cattle-Vision/cattle-vision-backend/releases/tag/ics-yolo26m-v1) do repositório (ver detalhes em [`models/COMO_BAIXAR_ICS_ONNX.txt`](models/COMO_BAIXAR_ICS_ONNX.txt)).
+   - Baixe e salve em `cattle-vision-backend/models/ics_yolo26m.onnx` (ignorado no `.gitignore` e `.vercelignore`, mas copiado para `/app/models/ics_yolo26m.onnx` no Docker):
+     ```bash
+     curl -L -o models/ics_yolo26m.onnx "https://github.com/Cattle-Vision/cattle-vision-backend/releases/download/ics-yolo26m-v1/ics_yolo26m.onnx"
+     ```
    - *(Se não houver arquivo local nem `BLOB_READ_WRITE_TOKEN`/`ICS_MODEL_URL`, o container inicia normalmente e informa que a IA de ICS ainda não está disponível.)*
 2. **Criar e configurar o `.env` para Docker** (`cp .env.example .env` ou `Copy-Item .env.example .env` no PowerShell):
    ```env
