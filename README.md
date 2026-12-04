@@ -146,14 +146,35 @@ npm run dev                   # Inicia servidor em http://localhost:3001
 1. **Disponibilizar `ics_yolo26m.onnx` localmente (fora do Git):**
    - Coloque o arquivo em `cattle-vision-backend/models/ics_yolo26m.onnx` (ignorado no `.gitignore` e `.vercelignore`, mas incluído no Docker por não constar no `.dockerignore`).
    - *(Se não houver arquivo local nem `BLOB_READ_WRITE_TOKEN`/`ICS_MODEL_URL`, o container inicia normalmente e informa que a IA de ICS ainda não está disponível.)*
-2. **Definir variáveis de ambiente** no `.env` ou Compose (`AUTH_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `CORS_ORIGIN`, mantendo `STORAGE_MODE=local` para gravar imagens no volume Docker `backend_storage`).
+2. **Criar e configurar o `.env` para Docker** (`cp .env.example .env` ou `Copy-Item .env.example .env` no PowerShell):
+   ```env
+   PORT="3001"
+   CORS_ORIGIN="*"
+   AUTH_SECRET="sua-chave-secreta-jwt-com-32-ou-mais-caracteres"
+   ADMIN_EMAIL="admin@cattlecapture.com"
+   ADMIN_PASSWORD="sua-senha-admin-forte"
+   ADMIN_NAME="Administrador CattleVision"
+
+   POSTGRES_USER="postgres"
+   POSTGRES_PASSWORD="sua-senha-postgres"
+   POSTGRES_DB="cattle_vision"
+
+   STORAGE_MODE="local"
+   BLOB_STORE_ID=""
+   BLOB_READ_WRITE_TOKEN=""
+   ```
+   *(Não é necessário alterar `DATA_POSTGRES_PRISMA_URL` para rodar no Docker — o Compose já monta automaticamente `@postgres:5432` usando `POSTGRES_*`.)*
 3. **Subir os containers:**
    ```bash
    cd cattle-vision-backend
    docker compose up -d --build
    ```
    O entrypoint (`scripts/safe-start.js`) aguarda o `postgres` saudável, executa snapshot preventivo no volume `backend_backups` (`/app/backups`), aplica `npx prisma migrate deploy` e inicia `node dist/main.js` na porta `3001`.
-4. **Validar:** `curl http://localhost:3001/api/health` e `curl http://localhost:3001/api/ics`.
+4. **Validar e URLs do serviço:**
+   - API base (Docker/local): `http://localhost:3001` (ou `http://IP_DO_SERVIDOR:3001`)
+   - Healthcheck: `http://localhost:3001/api/health`
+   - Status da IA de ICS: `http://localhost:3001/api/ics`
+   - Banco PostgreSQL: interno no Docker em `postgres:5432` (exposto no host em `localhost:5432`)
 
 ### Opção B: Produção via Vercel (Serverless)
 
@@ -173,6 +194,7 @@ npm run dev                   # Inicia servidor em http://localhost:3001
    npx vercel link         # primeira vez
    npx vercel --prod
    ```
+   URLs em produção (exemplo do projeto): `https://cattle-vision-backend.vercel.app` (`/api/health`, `/api/ics`). Configure essa mesma URL em `INTERNAL_API_URL` / `NEXT_PUBLIC_API_URL` no `cattle-vision-frontend`.
 
 ---
 
